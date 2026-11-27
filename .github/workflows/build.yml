@@ -1,0 +1,150 @@
+name: Build PZY SFX
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'PZY_SFX_*_Source.zip'
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Fabric 1.21.1 mod
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Extract PZY SFX source ZIP safely
+        id: src
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path, PurePosixPath
+          from zipfile import ZipFile
+          import os, re, stat
+
+          def ver_key(path):
+              match = re.fullmatch(r"PZY_SFX_(\d+(?:\.\d+)*)_Source\.zip", path.name)
+              return tuple(int(part) for part in match.group(1).split(".")) if match else None
+
+          archives = [path for path in Path(".").glob("PZY_SFX_*_Source.zip") if ver_key(path)]
+          if not archives:
+              raise SystemExit("No PZY_SFX_<version>_Source.zip found at repository root")
+
+          archive = max(archives, key=ver_key)
+          version = ".".join(str(part) for part in ver_key(archive))
+          print(f"Using {archive} (version {version})")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"version={version}\n")
+
+          if not archive.is_file() or archive.stat().st_size == 0:
+              raise SystemExit("Source ZIP is missing or empty")
+
+          destination = Path("project")
+          destination.mkdir(parents=True, exist_ok=True)
+          root = destination.resolve()
+          with ZipFile(archive) as source:
+              bad = source.testzip()
+              if bad:
+                  raise SystemExit(f"Corrupt ZIP entry: {bad}")
+              for info in source.infolist():
+                  name = PurePosixPath(info.filename)
+                  if name.is_absolute() or ".." in name.parts:
+                      raise SystemExit(f"Unsafe ZIP path: {info.filename}")
+                  mode = (info.external_attr >> 16) & 0o170000
+                  if mode == stat.S_IFLNK:
+                      raise SystemExit(f"Symbolic links are not allowed: {info.filename}")
+              source.extractall(destination)
+
+          candidates = [destination] if (destination / "settings.gradle").is_file() else [
+              path.parent for path in destination.rglob("settings.gradle")
+          ]
+          candidates = [path for path in candidates if (path / "build.gradle").is_file()]
+          if len(candidates) != 1:
+              raise SystemExit(f"Expected exactly one Gradle project, found {len(candidates)}")
+
+          project_dir = candidates[0].resolve()
+          if not project_dir.is_relative_to(root):
+              raise SystemExit("Gradle project resolved outside the extraction directory")
+
+          required = [
+              project_dir / "gradle.properties",
+              project_dir / "src/main/resources/fabric.mod.json",
+              project_dir / "src/main/resources/pzysfx.client.mixins.json",
+              project_dir / "src/main/resources/assets/pzy/sounds.json",
+              project_dir / "src/main/java/th/pzy/pzysfx/client/PzySfxClient.java",
+              project_dir / "src/main/java/th/pzy/pzysfx/client/PzySoundEvents.java",
+          ]
+          for path in required:
+              if not path.is_file():
+                  raise SystemExit(f"Required PZY SFX source file missing: {path.relative_to(project_dir)}")
+
+          Path("project_dir.txt").write_text(str(project_dir), encoding="utf-8")
+          print(f"Prepared PZY SFX source project: {project_dir}")
+          PY
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+          cache-dependency-path: project/**/gradle.properties
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.14.3'
+
+      - name: Build PZY SFX
+        shell: bash
+        run: |
+          PROJECT_DIR="$(cat project_dir.txt)"
+          gradle --no-daemon --console=plain -p "$PROJECT_DIR" clean build
+
+      - name: Verify installable PZY SFX JAR
+        shell: bash
+        env:
+          PZY_VERSION: ${{ steps.src.outputs.version }}
+        run: |
+          PROJECT_DIR="$(cat project_dir.txt)"
+          JAR="$PROJECT_DIR/build/libs/pzy-sfx-${PZY_VERSION}.jar"
+          test -s "$JAR"
+          python - "$JAR" "$PZY_VERSION" <<'PY'
+          import json
+          import sys
+          from zipfile import ZipFile
+
+          jar_path, expected_version = sys.argv[1], sys.argv[2]
+          with ZipFile(jar_path) as jar:
+              names = set(jar.namelist())
+              required = {
+                  "fabric.mod.json",
+                  "pzysfx.client.mixins.json",
+                  "assets/pzy/sounds.json",
+                  "assets/pzy/sounds/dig/stone1.ogg",
+                  "th/pzy/pzysfx/client/PzySfxClient.class",
+                  "th/pzy/pzysfx/client/PzySoundEvents.class",
+                  "th/pzy/pzysfx/client/config/PzySfxConfig.class",
+              }
+              missing = sorted(required - names)
+              if missing:
+                  raise SystemExit("JAR is missing required entries:\n" + "\n".join(missing))
+              metadata = json.loads(jar.read("fabric.mod.json"))
+              if metadata.get("id") != "pzysfx" or metadata.get("version") != expected_version:
+                  raise SystemExit("Unexpected PZY SFX mod id or version in fabric.mod.json")
+          print(f"Verified PZY SFX {expected_version} installable JAR")
+          PY
+
+      - name: Upload installable JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: PZY-SFX-${{ steps.src.outputs.version }}-Fabric-1.21.1
+          path: project/**/build/libs/pzy-sfx-${{ steps.src.outputs.version }}.jar
+          if-no-files-found: error
+          retention-days: 30
